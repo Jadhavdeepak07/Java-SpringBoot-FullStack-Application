@@ -1,40 +1,51 @@
+
 name: Backend to EC2
 
 on:
+  workflow_dispatch:
   # push:
   #   branches:
   #     - main
-  workflow_dispatch:
 
 jobs:
   build-deploy:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Checkout repository
       - name: Checkout Repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
+      # 2. Setup Java
       - name: Set up Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v5
         with:
           distribution: temurin
-          java-version: 17
+          java-version: '17'
           cache: maven
-      
+
+      # 3. Maven Build and SonarQube Scan
       - name: Build and SonarQube Scan
+        id: sonar
         working-directory: backend
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
           SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
         run: |
-          mvn clean verify sonar:sonar \
+          set -e
+
+          echo "Building Spring Boot application..."
+
+          mvn -B clean verify sonar:sonar \
             -DskipTests \
             -Dsonar.projectKey=backend \
             -Dsonar.projectName=backend \
-            -Dsonar.host.url=$SONAR_HOST_URL \
-            -Dsonar.token=$SONAR_TOKEN
-      
+            -Dsonar.host.url="$SONAR_HOST_URL" \
+            -Dsonar.token="$SONAR_TOKEN"
+
+      # 4. SonarQube Quality Gate
       - name: SonarQube Quality Gate
+        id: quality
         uses: SonarSource/sonarqube-quality-gate-action@v1.2.0
         with:
           scanMetadataReportFile: backend/target/sonar/report-task.txt
@@ -42,6 +53,7 @@ jobs:
         env:
           SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
 
+      # 5. Prepare EC2
       - name: Prepare EC2
         uses: appleboy/ssh-action@v1.1.0
         with:
@@ -50,8 +62,21 @@ jobs:
           key: ${{ secrets.EC2_KEY }}
           script: |
             set -e
-            sudo yum install -y git maven java-17-amazon-corretto
 
+            echo "Preparing EC2..."
+
+            if command -v dnf >/dev/null 2>&1; then
+              sudo dnf install -y git maven java-17-amazon-corretto
+            else
+              sudo yum install -y git maven java-17-amazon-corretto
+            fi
+
+            echo "Checking installations..."
+            git --version
+            mvn -version
+            java -version
+
+      # 6. Clone or Update Repository
       - name: Clone / Pull Repository
         uses: appleboy/ssh-action@v1.1.0
         with:
@@ -60,20 +85,33 @@ jobs:
           key: ${{ secrets.EC2_KEY }}
           script: |
             set -e
+
             APP_DIR=/home/ec2-user/app
             REPO_NAME=Java-springboot-project
             REPO_URL=https://github.com/CloudTechDevOps/Java-springboot-project.git
-            mkdir -p $APP_DIR
-            cd $APP_DIR
+
+            mkdir -p "$APP_DIR"
+            cd "$APP_DIR"
+
             if [ -d "$REPO_NAME/.git" ]; then
-              cd $REPO_NAME
-              git reset --hard
-              git pull origin main
+              echo "Updating repository..."
+
+              cd "$REPO_NAME"
+              git fetch origin main
+              git reset --hard origin/main
+
             else
-              git clone $REPO_URL
-              cd $REPO_NAME
+              echo "Cloning repository..."
+
+              git clone --branch main "$REPO_URL" "$REPO_NAME"
+              cd "$REPO_NAME"
             fi
 
+            echo "Repository updated successfully."
+
+            git log -1 --oneline
+
+      # 7. Build Maven Application on EC2
       - name: Build Maven Application
         uses: appleboy/ssh-action@v1.1.0
         with:
@@ -81,63 +119,99 @@ jobs:
           username: ec2-user
           key: ${{ secrets.EC2_KEY }}
           script: |
-            cd /home/ec2-user/app/Java-springboot-project/backend
-            mvn clean package -DskipTests -U
+            set -e
 
+            cd /home/ec2-user/app/Java-springboot-project/backend
+
+            echo "Starting Maven build..."
+
+            mvn -B clean package -DskipTests -U
+
+            echo "Checking generated JAR..."
+
+            ls -lh target/datastore-0.0.7.jar
+
+            echo "Maven build successful."
+
+      # 8. Stop Old Application
       - name: Stop Old Application
         uses: appleboy/ssh-action@v1.1.0
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ec2-user
           key: ${{ secrets.EC2_KEY }}
-          script_stop: false
           script: |
-            PID=$(ps -ef | grep '[d]atastore-0.0.7.jar' | awk '{print $2}')
-      
-            if [ -z "$PID" ]; then
-              echo "Application is not running."
-              exit 0
-            fi
-      
-            echo "Stopping PID: $PID"
-            kill -15 $PID
-            sleep 5
-      
-            if ps -p $PID > /dev/null 2>&1; then
-              echo "Force killing PID: $PID"
-              kill -9 $PID
-            fi
-      
-            echo "Application stopped."
+            echo "Stopping old application..."
 
+            PID_FILE=/home/ec2-user/app/app.pid
+
+            if [ -f "$PID_FILE" ]; then
+              PID=$(cat "$PID_FILE")
+
+              if kill -0 "$PID" 2>/dev/null; then
+                kill -15 "$PID"
+
+                for i in $(seq 1 15); do
+                  if ! kill -0 "$PID" 2>/dev/null; then
+                    break
+                  fi
+                  sleep 1
+                done
+
+                if kill -0 "$PID" 2>/dev/null; then
+                  echo "Application did not stop gracefully."
+                  kill -9 "$PID"
+                fi
+              fi
+
+              rm -f "$PID_FILE"
+            else
+              echo "No application PID file found."
+            fi
+
+            echo "Old application stop step completed."
+
+      # 9. Start New Application
       - name: Start Application
         uses: appleboy/ssh-action@v1.1.0
+        env:
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_USERNAME: ${{ secrets.DB_USERNAME }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
         with:
           host: ${{ secrets.EC2_HOST }}
           username: ec2-user
           key: ${{ secrets.EC2_KEY }}
+          envs: DB_HOST,DB_USERNAME,DB_PASSWORD
           script: |
+            set -e
+
+            APP_DIR=/home/ec2-user/app
             LOG_DIR=/var/log/app
-            sudo mkdir -p $LOG_DIR
-            sudo chown ec2-user:ec2-user $LOG_DIR
-            cd /home/ec2-user/app/Java-springboot-project/backend/target
+            JAR_DIR=$APP_DIR/Java-springboot-project/backend/target
+
+            sudo mkdir -p "$LOG_DIR"
+            sudo chown ec2-user:ec2-user "$LOG_DIR"
+
+            cd "$JAR_DIR"
+
+            echo "Starting Spring Boot application..."
+
             nohup env \
-              MYSQL_HOST=${{ secrets.DB_HOST }} \
+              MYSQL_HOST="$DB_HOST" \
               MYSQL_PORT=3306 \
-              MYSQL_USERNAME=${{ secrets.DB_USERNAME }} \
-              MYSQL_PASSWORD=${{ secrets.DB_PASSWORD }} \
-              LOG_FILE_PATH=$LOG_DIR/datastore.log \
-              java -jar datastore-0.0.7.jar --server.port=8084 \
-              > $LOG_DIR/nohup.out 2>&1 &
+              MYSQL_USERNAME="$DB_USERNAME" \
+              MYSQL_PASSWORD="$DB_PASSWORD" \
+              LOG_FILE_PATH="$LOG_DIR/datastore.log" \
+              java -jar datastore-0.0.7.jar \
+              --server.port=8084 \
+              > "$LOG_DIR/nohup.out" 2>&1 &
 
-      - name: Wait for App Startup
-        uses: appleboy/ssh-action@v1.1.0
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ec2-user
-          key: ${{ secrets.EC2_KEY }}
-          script: sleep 15
+            echo $! > "$APP_DIR/app.pid"
 
+            echo "Application process started."
+
+      # 10. Verify Application Health
       - name: Verify Application
         uses: appleboy/ssh-action@v1.1.0
         with:
@@ -145,10 +219,33 @@ jobs:
           username: ec2-user
           key: ${{ secrets.EC2_KEY }}
           script: |
-            HEALTH=$(curl -s http://localhost:8084/actuator/health)
-            echo "$HEALTH"
-            [[ "$HEALTH" == *'"status":"UP"'* ]]
+            set -e
 
+            echo "Checking application health..."
+
+            for i in $(seq 1 30); do
+
+              if HEALTH=$(curl -fsS http://localhost:8084/actuator/health); then
+                echo "$HEALTH"
+
+                if echo "$HEALTH" | grep -q '"status"[[:space:]]*:[[:space:]]*"UP"'; then
+                  echo "Application is healthy!"
+                  exit 0
+                fi
+              fi
+
+              echo "Waiting for application... attempt $i"
+              sleep 2
+            done
+
+            echo "Application health check failed."
+
+            echo "Application logs:"
+            tail -100 /var/log/app/nohup.out
+
+            exit 1
+
+      # 11. Send Deployment Report
       - name: Send Deployment Report
         if: always()
         uses: dawidd6/action-send-mail@v3
@@ -156,17 +253,26 @@ jobs:
           server_address: smtp.gmail.com
           server_port: 465
           secure: true
+
           username: ${{ secrets.EMAIL_USERNAME }}
           password: ${{ secrets.EMAIL_PASSWORD }}
+
           subject: Backend Deployment Report - ${{ github.repository }}
+
           to: ${{ secrets.EMAIL_TO }}
           from: ${{ secrets.EMAIL_USERNAME }}
+
           body: |
+            Backend Deployment Report
+
             Repository: ${{ github.repository }}
             Branch: ${{ github.ref_name }}
             Commit: ${{ github.sha }}
-            Status: ${{ job.status }}
+
+            Workflow Status: ${{ job.status }}
+
             Actor: ${{ github.actor }}
             Workflow: ${{ github.workflow }}
-            SonarQube: Completed
-            Quality Gate: Passed if workflow succeeded.
+
+            Check GitHub Actions logs for detailed build,
+            SonarQube and deployment results.
